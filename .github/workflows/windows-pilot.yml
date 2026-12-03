@@ -43,5 +43,18 @@ jobs:
         if: always()
         with:
           name: ${{ matrix.artifact }}
-          path: runs/
+          path: |
+            runs/**/comparison.json
+            runs/**/save-control.json
+            runs/**/request.json
+            runs/**/report.json
+            runs/**/report.md
+            runs/**/result.json
+            runs/**/steps.jsonl
+            runs/**/console.log
+            runs/**/ghost.stderr.log
+            runs/**/failure.png
+            runs/**/profile/config.xml
+            runs/**/profile/shortcuts.xml
+            runs/**/wp-*.txt
           if-no-files-found: error

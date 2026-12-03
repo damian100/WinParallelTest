@@ -25,7 +25,7 @@ $ghost = "C:\qa\ghost\ghost-mcp.exe"
 
 각 조건의 결과와 소요 시간은 결과 폴더의 `comparison.json`에 남는다. 콘솔 로그와 개별 판정 근거는 같은 폴더 아래에 있다. 유휴 상태의 사용자 데스크톱에서 실행하면 약 50ms 간격으로 관측한 전경 창 전환 수와 커서 위치 변화 수도 비교할 수 있다. 사용자 자신의 조작도 변화 수에 포함된다. 짧은 포커스 전환과 키 전달 오류는 표본 사이에서 발생할 수 있다. 간섭 수용 실험에서는 다른 창에 정해진 문장을 계속 입력하고 마지막에 그 창의 텍스트도 확인한다.
 
-GitHub Actions는 PR에서 pytest와 두 편집기의 네이티브 실험을 실행한다. **Actions → Windows pilot → Run workflow**에서도 실행할 수 있다. 편집기별 비교는 세 번 반복하고, 결과는 `windows-pilot-results`와 `windows-classic-notepad-results` 아티팩트에 남는다. 사용자가 다른 창에 입력하는 실험은 로그인한 PC에서 진행한다.
+GitHub Actions는 PR에서 `tests`, `Windows GUI (notepad++)`, `Windows GUI (classic-notepad)`를 실행한다. **Actions → Windows pilot → Run workflow**에서도 실행할 수 있다. 편집기별 비교는 세 번 반복하고, 판정·로그·테스트 입력 파일은 `windows-pilot-results`와 `windows-classic-notepad-results` 아티팩트에 남는다. 사용자가 다른 창에 입력하는 실험은 로그인한 PC에서 진행한다.
 
 비교 실험 뒤에는 같은 공식 바이너리에서 저장 회귀를 의도적으로 만든다. 두 프로필에서 같은 표식을 입력하고 F9, F6을 차례로 누른다. 첫 프로필의 F9는 ‘끝 공백 제거’를 실행하고, 두 번째 프로필에서는 F9에 명령이 할당되어 있지 않다. F6으로 저장한 실제 파일에서 끝 공백 두 개가 사라지면 FAIL, 두 공백을 포함해 바이트 전체가 일치하면 PASS다. 정확히 이 차이를 관측하면 `save-control.json`의 `confirmed`가 참이 된다. 포커스·커서 변화는 결과에 기록한 뒤 사용자의 동작과 함께 해석한다.
 
