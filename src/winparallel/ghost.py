@@ -100,6 +100,15 @@ class Desktop:
     async def press_key(self, window: WindowKey, key: str) -> None:
         await self.to_window("press", window, key=key)
 
+    async def invoke_menu(self, window: WindowKey, command_id: int, shortcut: str) -> None:
+        if os.name != "nt" or self.native_name is None:
+            await self.press_key(window, shortcut)
+            return
+        from .win32_window import on_owned_window, post_menu_command
+
+        await on_owned_window(self, window, post_menu_command, command_id)
+        self.evidence.record("menu_command", hwnd=window, command_id=command_id)
+
     async def capture_failure(self) -> None:
         if self.last_window is None:
             self.evidence.record("capture_unavailable", reason="No owned window was identified")

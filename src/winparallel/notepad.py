@@ -88,7 +88,11 @@ async def exercise(desktop: GuiSession, app: Path, case: str, token: str, eviden
     await desktop.observe("document_modified", lambda w: w.key == main and w.title.startswith("*"))
 
     if case == "cancel-save-as":
-        await desktop.press_key(main, "F9")
+        if invoke_menu := getattr(desktop, "invoke_menu", None):
+            # The Column Editor can still own focus while its window is being hidden.
+            await invoke_menu(main, 41008, "F9")
+        else:
+            await desktop.press_key(main, "F9")
         await dismiss_save_as(desktop, main)
         evidence.expect_bytes(document, original)
         await desktop.observe("edit_retained", lambda w: w.key == main and w.title.startswith("*"))

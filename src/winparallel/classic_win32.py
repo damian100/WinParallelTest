@@ -14,16 +14,9 @@ import win32process
 from .evidence import Blocked
 from .ghost import Desktop
 from .gui import WindowKey
+from .win32_window import on_owned_window
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
-_user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
-_user32.GetThreadDesktop.restype = wintypes.HANDLE
-_user32.OpenDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-_user32.OpenDesktopW.restype = wintypes.HANDLE
-_user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
-_user32.SetThreadDesktop.restype = wintypes.BOOL
-_user32.CloseDesktop.argtypes = [wintypes.HANDLE]
-_user32.CloseDesktop.restype = wintypes.BOOL
 _user32.GetMenuStringW.argtypes = [
     wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR, ctypes.c_int, wintypes.UINT,
 ]
@@ -46,28 +39,6 @@ def require_classic_menu(app: Path) -> None:
         raise Blocked(f"No classic Notepad menu resource in {app.name}") from error
     if not menus:
         raise Blocked(f"No classic Notepad menu resource in {app.name}")
-
-
-def _on_owned_desktop(name, pid, hwnd, action, *args):
-    original = _user32.GetThreadDesktop(win32api.GetCurrentThreadId())
-    if not original:
-        raise ctypes.WinError(ctypes.get_last_error())
-    access = win32con.DESKTOP_READOBJECTS | win32con.DESKTOP_WRITEOBJECTS
-    private = _user32.OpenDesktopW(name, 0, False, access)
-    if not private:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        if not _user32.SetThreadDesktop(private):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            if win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
-                raise Blocked(f"Window {hwnd} is no longer owned by PID {pid}")
-            return action(hwnd, *args)
-        finally:
-            if not _user32.SetThreadDesktop(original):
-                raise ctypes.WinError(ctypes.get_last_error())
-    finally:
-        _user32.CloseDesktop(private)
 
 
 def _process_image(pid: int) -> Path:
@@ -112,20 +83,6 @@ def _post_file_command(hwnd, command):
 
 
 class ClassicDesktop(Desktop):
-    async def _native(self, window: WindowKey, action, *args):
-        name = self.native_name
-        suffix = re.escape(self.id[:24])
-        if name is None or re.fullmatch(rf"ghost-\d+-\d+-{suffix}", name) is None:
-            raise Blocked("Ghost did not identify the private Win32 desktop for classic Notepad")
-        pid = await self.owned_pid(window)
-        operation = asyncio.create_task(asyncio.to_thread(_on_owned_desktop, name, pid, window, action, *args))
-        try:
-            return await asyncio.shield(operation)
-        except asyncio.CancelledError:
-            # Finish the bounded native call before Ghost closes the desktop.
-            await asyncio.gather(operation, return_exceptions=True)
-            raise
-
     async def verify_image(self, window: WindowKey, app: Path) -> None:
         pid = await self.owned_pid(window)
         image = await asyncio.to_thread(_process_image, pid)
@@ -134,21 +91,21 @@ class ClassicDesktop(Desktop):
         self.evidence.record("process_image", pid=pid, image=str(image))
 
     async def type_text(self, window: WindowKey, text: str) -> None:
-        await self._native(window, _replace, 0, 0, text)
+        await on_owned_window(self, window, _replace, 0, 0, text)
         self.evidence.record("type", hwnd=window, text=text)
 
     async def trim_save_control(self, window: WindowKey, end: int) -> None:
-        await self._native(window, _replace, end - 2, end, "")
+        await on_owned_window(self, window, _replace, end - 2, end, "")
         self.evidence.record("trim_save_control", hwnd=window)
 
     async def file_command(self, window: WindowKey, command: str) -> None:
-        command_id = await self._native(window, _post_file_command, command)
+        command_id = await on_owned_window(self, window, _post_file_command, command)
         self.evidence.record("file_command", hwnd=window, command=command, command_id=command_id)
 
     async def observe_modified(self, window: WindowKey, label: str, expected: bool) -> None:
         deadline = asyncio.get_running_loop().time() + 12
         while True:
-            modified = bool(await self._native(window, _edit_message, win32con.EM_GETMODIFY))
+            modified = bool(await on_owned_window(self, window, _edit_message, win32con.EM_GETMODIFY))
             if modified == expected:
                 self.evidence.record(label, hwnd=window, modified=modified)
                 return
