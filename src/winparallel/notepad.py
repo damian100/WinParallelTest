@@ -6,12 +6,18 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from .evidence import Blocked, Evidence
-from .gui import BackendFactory, GuiSession, dismiss_save_as
+from .gui import BackendFactory, GuiSession, WindowKey, dismiss_save_as
 from .runner import CASE_TIMEOUT_SECONDS, execute_session, unpack_executable
 from .workspace import TestSession
 
 CASES = ("save", "convert-lf", "cancel-save-as")
 SUITE_VERSION = 1
+# Notepad++ menuCmdID.h.
+SAVE_COMMAND = 41006
+SAVE_AS_COMMAND = 41008
+TRIM_COMMAND = 42024
+COLUMN_EDITOR_COMMAND = 42034
+CONVERT_LF_COMMAND = 45002
 
 
 def new_seed(case: str) -> str:
@@ -28,15 +34,15 @@ def unpack_portable(archive: Path, target: Path) -> Path:
 def prepare_profile(profile: Path, case: str, *, trim_before_save: bool = False) -> None:
     profile.mkdir()
     # Notepad++ menuCmdID.h. F6 saves. F9 invokes a case-specific command.
-    commands = [(41006, 117)]
+    commands = [(SAVE_COMMAND, 117)]
     if case == "convert-lf":
-        commands.append((45002, 120))
+        commands.append((CONVERT_LF_COMMAND, 120))
     elif case == "cancel-save-as":
-        commands.append((41008, 120))
+        commands.append((SAVE_AS_COMMAND, 120))
     elif trim_before_save:
-        commands.append((42024, 120))
+        commands.append((TRIM_COMMAND, 120))
     if case != "convert-lf":
-        commands.append((42034, 121))  # F10 opens Column Editor.
+        commands.append((COLUMN_EDITOR_COMMAND, 121))  # F10 opens Column Editor.
     shortcuts = "".join(
         f'<Shortcut id="{command}" Ctrl="no" Alt="no" Shift="no" Key="{key}"/>'
         for command, key in commands
@@ -48,6 +54,13 @@ def prepare_profile(profile: Path, case: str, *, trim_before_save: bool = False)
     if case != "convert-lf":
         config += '<ColumnEditor choice="text"/>'
     (profile / "config.xml").write_text(config + "</NotepadPlus>", encoding="utf-8")
+
+
+async def _document_command(desktop: GuiSession, window: WindowKey, command_id: int, shortcut: str) -> None:
+    if invoke_menu := getattr(desktop, "invoke_menu", None):
+        await invoke_menu(window, command_id, shortcut)
+    else:
+        await desktop.press_key(window, shortcut)
 
 
 async def exercise(desktop: GuiSession, app: Path, case: str, token: str, evidence: Evidence,
@@ -69,11 +82,11 @@ async def exercise(desktop: GuiSession, app: Path, case: str, token: str, eviden
         raise Blocked("No owned document window was identified")
 
     if case == "convert-lf":
-        await desktop.press_key(main, "F9")
+        await _document_command(desktop, main, CONVERT_LF_COMMAND, "F9")
     else:
         # Ghost sends UTF-16 WM_SETTEXT. Use the dialog's standard Edit control
         # because Scintilla in the document window reads it as a byte string.
-        await desktop.press_key(main, "F10")
+        await _document_command(desktop, main, COLUMN_EDITOR_COMMAND, "F10")
         editor = await desktop.observe(
             "column_editor_open",
             lambda w: w.key != main and w.title.strip().casefold() in {
@@ -88,18 +101,15 @@ async def exercise(desktop: GuiSession, app: Path, case: str, token: str, eviden
     await desktop.observe("document_modified", lambda w: w.key == main and w.title.startswith("*"))
 
     if case == "cancel-save-as":
-        if invoke_menu := getattr(desktop, "invoke_menu", None):
-            # The Column Editor can still own focus while its window is being hidden.
-            await invoke_menu(main, 41008, "F9")
-        else:
-            await desktop.press_key(main, "F9")
+        await _document_command(desktop, main, SAVE_AS_COMMAND, "F9")
         await dismiss_save_as(desktop, main)
         evidence.expect_bytes(document, original)
         await desktop.observe("edit_retained", lambda w: w.key == main and w.title.startswith("*"))
 
     if before_save_key is not None:
+        # The control compares different bindings for this same shortcut.
         await desktop.press_key(main, before_save_key)
-    await desktop.press_key(main, "F6")
+    await _document_command(desktop, main, SAVE_COMMAND, "F6")
     await desktop.observe(
         "document_marked_saved",
         lambda w: w.key == main and document.name in w.title and not w.title.startswith("*"),

@@ -133,7 +133,7 @@ def check_save_oracle(build, ghost, root, *, editor=DEFAULT_EDITOR):
             session = TestSession.standalone("save", seed, directory, editor=editor)
             outcome = asyncio.run(classic_notepad.run_session(build, session, str(ghost), trim_before_save=trim))
         else:
-            # Both controls press F9 then F6. Only the trim profile binds F9.
+            # Both controls press F9 before Save. Only the trim profile binds F9.
             setup = trim_on_save if trim else notepad.prepare_profile
             outcome = asyncio.run(notepad.run_case(
                 build, str(ghost), "save", seed, directory, configure_profile=setup, before_save_key="F9",
