@@ -56,6 +56,12 @@ def _prepare(archive: Path, target: Path) -> Path:
     return app
 
 
+def _matches_document(title: str, document: Path) -> bool:
+    # Windows may hide the known .txt extension in the title bar.
+    caption = title.removeprefix("*").partition(" - ")[0].strip().casefold()
+    return caption in {document.name.casefold(), document.stem.casefold()}
+
+
 async def exercise(desktop: "ClassicDesktop", app: Path, case: str, token: str, evidence: Evidence,
                    *, trim_before_save: bool = False) -> None:
     document = evidence.directory / f"wp-{token}.txt"
@@ -67,7 +73,7 @@ async def exercise(desktop: "ClassicDesktop", app: Path, case: str, token: str, 
     document.write_bytes(original)
     evidence.record("seed_file", file=document.name, initial_hex=original.hex(), expected_hex=expected.hex())
     await desktop.launch(subprocess.list2cmdline([str(app), str(document)]))
-    main = await desktop.observe("document_open", lambda w: document.name in w.title)
+    main = await desktop.observe("document_open", lambda w: _matches_document(w.title, document))
     if main is None:
         raise Blocked("No owned classic Notepad document window was identified")
     await desktop.verify_image(main, app)

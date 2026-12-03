@@ -30,6 +30,7 @@ class Evidence:
         self.session_id = session_id
         self.backend: dict | None = None
         self.processes: list[dict] = []
+        self.file_checks = 0
         self.start = time.monotonic()
 
     def launched(self, pid: int, desktop: str, command: str) -> None:
@@ -53,5 +54,6 @@ class Evidence:
             "check_file", file=path.name, expected_hex=expected.hex(),
             observed_hex=None if actual is None else actual.hex(),
         )
+        self.file_checks += 1
         if actual != expected:
             raise Mismatch(f"{path.name}: expected {expected!r}, observed {actual!r}")

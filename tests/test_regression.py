@@ -179,6 +179,60 @@ def test_classic_snapshot_preserves_resources_and_has_stable_bytes(tmp_path, mon
         assert package.read("ko-KR/notepad.exe.mui") == b"Korean resources"
 
 
+def test_classic_document_title_can_hide_the_extension():
+    document = Path("wp-session.txt")
+    assert classic_notepad._matches_document("wp-session - Notepad", document)
+    assert classic_notepad._matches_document("wp-session.txt - Windows 메모장", document)
+    assert not classic_notepad._matches_document("wp-session-other - Notepad", document)
+
+
+def test_project_suite_runs_only_after_the_case_launches_and_checks_bytes(tmp_path, ghost, monkeypatch):
+    extension = tmp_path / "suite-fixture"
+    extension.mkdir()
+    (extension / "project_gui.py").write_text(
+        """from winparallel.notepad import exercise as save, prepare_profile, unpack_portable
+from winparallel.project import ProjectSuite
+
+async def exercise(desktop, app, case, seed, evidence):
+    if case == "project-save":
+        prepare_profile(evidence.directory / "profile", "save")
+        await save(desktop, app, "save", seed, evidence)
+
+SUITE = ProjectSuite(("project-save", "no-operation"), 3, unpack_portable, exercise)
+""", encoding="utf-8",
+    )
+    existing = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, (str(extension), existing))))
+    workspace = tmp_path / "project"
+    run_cli("run", "--editor", "python:project_gui", "--build", build(tmp_path / "app.zip", "working"),
+            "--workspace", workspace, "--ghost", ghost, "--jobs", 2, expected=2)
+    path, = (workspace / "runs").glob("*/report.json")
+    report = read(path)
+    assert report["editor"] == "python:project_gui" and report["suite_version"] == 3
+    assert [(case["case"], case["status"]) for case in report["cases"]] == [
+        ("project-save", "PASS"), ("no-operation", "BLOCKED"),
+    ]
+
+
+def test_retest_requires_explicit_selection_of_a_project_suite(tmp_path, monkeypatch, capsys):
+    marker = tmp_path / "imported"
+    (tmp_path / "foreign_gui.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n", encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    prior = tmp_path / "previous.json"
+    write_json(prior, {
+        "schema": 2, "editor": "python:foreign_gui", "suite_version": 1,
+        "build": {"sha256": "a" * 64},
+        "cases": [{"case": "save", "seed": "b" * 32, "status": "FAIL"}],
+    })
+    with pytest.raises(SystemExit) as rejected:
+        main(["retest", str(prior), "--build", str(build(tmp_path / "app.zip", "working"))])
+    assert rejected.value.code == 2
+    assert "Select the trusted project module explicitly" in capsys.readouterr().err
+    assert not marker.exists()
+
+
 def test_two_host_clients_keep_identical_cases_in_separate_workspaces(tmp_path, ghost, monkeypatch):
     monkeypatch.setenv("WP_EXPERIMENT_SEED", "shared-input")
     archive = build(tmp_path / "editor.zip", "working")

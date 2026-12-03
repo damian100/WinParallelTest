@@ -77,6 +77,28 @@ $prior = "C:\qa\runs\<첫 실행 ID>\report.json"
 
 케이스 전용 설정이 F6, F9, F10을 Notepad++ 메뉴 명령에 연결한다. 일반 저장과 다른 이름으로 저장 취소에서는 F10으로 열 편집기를 열어 빈 문서에 표식을 삽입한다. 기본 Ctrl+S 조합의 키 이벤트는 별도의 사용 시나리오다. Ghost는 표준 입출력으로 연결하며, 숨은 데스크톱에 시작한 PID의 창만 입력과 캡처 대상으로 쓴다. 현재 대화상자 제목은 영어와 한국어를 지원한다.
 
+## 프로젝트의 GUI 케이스 연결
+
+검사할 프로젝트의 Python 모듈을 WinParallel과 같은 환경에 설치한다. 모듈은 팀의 앱 준비와 케이스 함수를 `SUITE`로 공개한다.
+
+~~~python
+from winparallel.project import ProjectSuite
+from .gui_checks import exercise, prepare
+
+SUITE = ProjectSuite(cases=("save", "cancel-save-as"), version=1, prepare=prepare, exercise=exercise)
+~~~
+
+- `prepare(archive, runtime)`에서 배포 ZIP을 세션의 `runtime`에 풀고 실행 파일의 경로를 반환한다. 일반 ZIP은 `winparallel.runner.unpack_executable(archive, runtime, "your-app.exe")`를 사용할 수 있다.
+- `async exercise(desktop, app, case, seed, evidence)`에서 `evidence.directory`에 입력 파일을 만들고, `desktop`으로 앱을 실행해 창을 찾고 조작한다. 저장을 관측한 뒤 `evidence.expect_bytes(path, expected)`로 디스크의 결과를 검사한다. 케이스의 입력이나 판정 의미가 바뀌면 `version`을 올린다.
+
+프로젝트 CI의 빌드 단계가 만든 ZIP을 검증 단계에 전달한다. `run`의 종료 코드로 빌드 판정을 연결하고 런 디렉터리를 결과 아티팩트로 보관한다.
+
+~~~powershell
+& $python -m winparallel run --editor python:myproject.gui_suite --workspace $PWD --build $build --ghost $ghost
+~~~
+
+프로젝트 케이스를 재실행할 때는 `retest`에도 같은 `--editor python:myproject.gui_suite`를 명시한다.
+
 ## 결과 읽기
 
 | 파일 | 내용 |

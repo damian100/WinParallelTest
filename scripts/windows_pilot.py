@@ -109,7 +109,7 @@ def compare(build, ghost, root, repeats, *, editor=DEFAULT_EDITOR):
                 result = json.loads(path.read_text(encoding="utf-8"))
                 statuses[result["case"]] = result["status"]
             row.update(round=index + 1, mode=mode, seed=env["WP_EXPERIMENT_SEED"],
-                       outcomes={case: statuses.get(case, "BLOCKED") for case in SUITES[editor].CASES})
+                       outcomes={case: statuses.get(case, "BLOCKED") for case in SUITES[editor].cases})
             measurements.append(row)
             write_json(root / "comparison.json", experiment)
             print(f"{mode}: {row['wall_seconds']} s, {row['outcomes']}", flush=True)

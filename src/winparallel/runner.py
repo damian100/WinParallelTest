@@ -37,7 +37,10 @@ async def execute_session(archive: Path, session: TestSession, backend: BackendF
     try:
         session.runtime_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=session.id[:12] + "-", dir=session.runtime_root) as temporary:
-            app = prepare(archive, Path(temporary))
+            runtime = Path(temporary).resolve()
+            app = prepare(archive, runtime).resolve(strict=True)
+            if not app.is_relative_to(runtime) or not app.is_file():
+                raise Blocked("The suite must prepare its executable inside the private runtime directory")
             async with backend(app, evidence) as desktop:
                 deadline = asyncio.timeout(timeout)
                 try:
