@@ -18,8 +18,10 @@ from pathlib import Path
 from uuid import uuid4
 from zipfile import ZipFile
 
+from winparallel import classic_notepad, notepad
 from winparallel.evidence import write_json
-from winparallel.notepad import CASES, prepare_profile, run_case
+from winparallel.suites import DEFAULT_EDITOR, SUITES
+from winparallel.workspace import TestSession
 
 NPP = "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.portable.x64.zip"
 GHOST = "https://github.com/NORTHTEKDevs/ghost/releases/download/v0.24.8/ghost-windows-x64.zip"
@@ -75,17 +77,17 @@ def measure(command, env, directory):
     }
 
 
-def compare(build, ghost, root, repeats):
+def compare(build, ghost, root, repeats, *, editor=DEFAULT_EDITOR):
     measurements = []
     with build.open("rb") as stream:
         build_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     with ghost.open("rb") as stream:
         ghost_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-    experiment = {"build": build.name, "build_sha256": build_hash, "ghost_sha256": ghost_hash,
+    experiment = {"editor": editor, "build": build.name, "build_sha256": build_hash, "ghost_sha256": ghost_hash,
                   "platform": platform.platform(), "measurements": measurements}
     modes = ["direct-1", "direct-3", "runner-3"]
     for index in range(repeats):
-        env = {**os.environ, "WP_BUILD": str(build), "WP_GHOST": str(ghost),
+        env = {**os.environ, "WP_EDITOR": editor, "WP_BUILD": str(build), "WP_GHOST": str(ghost),
                "WP_EXPERIMENT_SEED": f"{root.name}-{index}"}
         env.pop("WP_RUN_DIR", None)
         # Rotate which mode runs first so every warm run doesn't favour one mode.
@@ -93,7 +95,7 @@ def compare(build, ghost, root, repeats):
             directory = root / f"{index + 1}-{mode}"
             directory.mkdir()
             if mode == "runner-3":
-                command = [sys.executable, "-m", "winparallel", "run", "--build", str(build),
+                command = [sys.executable, "-m", "winparallel", "run", "--editor", editor, "--build", str(build),
                            "--ghost", str(ghost), "--jobs", "3", "--workspace", str(root / "workspace"),
                            "--out", str(directory / "runs")]
             else:
@@ -107,7 +109,7 @@ def compare(build, ghost, root, repeats):
                 result = json.loads(path.read_text(encoding="utf-8"))
                 statuses[result["case"]] = result["status"]
             row.update(round=index + 1, mode=mode, seed=env["WP_EXPERIMENT_SEED"],
-                       outcomes={case: statuses.get(case, "BLOCKED") for case in CASES})
+                       outcomes={case: statuses.get(case, "BLOCKED") for case in SUITES[editor].cases})
             measurements.append(row)
             write_json(root / "comparison.json", experiment)
             print(f"{mode}: {row['wall_seconds']} s, {row['outcomes']}", flush=True)
@@ -117,38 +119,42 @@ def compare(build, ghost, root, repeats):
 
 
 def trim_on_save(profile, case):
-    prepare_profile(profile, case)
-    # Notepad++'s "Trim Trailing Space and Save" macro uses these two menu commands.
-    (profile / "shortcuts.xml").write_text(
-        '<NotepadPlus><Macros><Macro name="Trim then save" Ctrl="no" Alt="no" Shift="no" Key="117">'
-        '<Action type="2" message="0" wParam="42024" lParam="0" sParam=""/>'
-        '<Action type="2" message="0" wParam="41006" lParam="0" sParam=""/>'
-        '</Macro></Macros></NotepadPlus>', encoding="utf-8",
-    )
+    notepad.prepare_profile(profile, case, trim_before_save=True)
 
 
-def check_save_oracle(build, ghost, root):
-    """A genuine editor configuration regression on the same portable binary."""
+def check_save_oracle(build, ghost, root, *, editor=DEFAULT_EDITOR):
+    """Read the real saved file after an intentional trim and an ordinary save."""
     seed = uuid4().hex
     results = []
-    for name, setup in (("trim-on-save", trim_on_save), ("ordinary-save", prepare_profile)):
+    for trim, name in ((True, "trim-on-save"), (False, "ordinary-save")):
         directory = root / name
         directory.mkdir()
-        outcome = asyncio.run(run_case(build, str(ghost), "save", seed, directory, configure_profile=setup))
+        if editor == classic_notepad.EDITOR:
+            session = TestSession.standalone("save", seed, directory, editor=editor)
+            outcome = asyncio.run(classic_notepad.run_session(build, session, str(ghost), trim_before_save=trim))
+        else:
+            # Both controls press F9 before Save. Only the trim profile binds F9.
+            setup = trim_on_save if trim else notepad.prepare_profile
+            outcome = asyncio.run(notepad.run_case(
+                build, str(ghost), "save", seed, directory, configure_profile=setup, before_save_key="F9",
+            ))
         write_json(directory / "result.json", outcome)
         results.append(outcome)
     expected = f"winparallel-{seed}".encode()
     altered = root / "trim-on-save" / f"wp-{seed}.txt"
     caught = results[0]["status"] == "FAIL" and altered.is_file() and altered.read_bytes() == expected
-    confirmed = caught and results[1]["status"] == "PASS"
-    write_json(root / "save-control.json", {"seed": seed, "confirmed": confirmed, "cases": results})
+    cleaned = all(result["processes"] and all(p["termination_confirmed"] for p in result["processes"])
+                  for result in results)
+    confirmed = caught and results[1]["status"] == "PASS" and cleaned
+    write_json(root / "save-control.json", {"editor": editor, "seed": seed, "confirmed": confirmed, "cases": results})
     print(f"Save control: trim-on-save {results[0]['status']}, ordinary-save {results[1]['status']}", flush=True)
     return confirmed
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, help="Existing portable ZIP (default: fetch the pinned release)")
+    parser.add_argument("--editor", choices=SUITES, default=DEFAULT_EDITOR, help="Editor suite to compare")
+    parser.add_argument("--build", type=Path, help="Existing editor ZIP (default: use the suite's reference build)")
     parser.add_argument("--ghost", type=Path, help="Existing ghost-mcp.exe (default: fetch the pinned release)")
     parser.add_argument("--out", type=Path, default=Path("runs"))
     parser.add_argument("--repeat", type=int, default=1)
@@ -159,7 +165,13 @@ def main():
         parser.error("--repeat must be at least 1")
     with tempfile.TemporaryDirectory(prefix="wp-download-") as temporary:
         folder = Path(temporary)
-        build = args.build.resolve(strict=True) if args.build else download(NPP, NPP_SHA256, folder)
+        if args.build:
+            build = args.build.resolve(strict=True)
+        elif args.editor == classic_notepad.EDITOR:
+            build = folder / "classic-notepad.zip"
+            classic_notepad.snapshot_system_build(build)
+        else:
+            build = download(NPP, NPP_SHA256, folder)
         if args.ghost:
             ghost = args.ghost.resolve(strict=True)
         else:
@@ -168,8 +180,8 @@ def main():
         root = args.out.resolve() / f"comparison-{uuid4().hex}"
         root.mkdir(parents=True)
         print(root, flush=True)
-        comparison_exit = compare(build, ghost, root, args.repeat)
-        control_passed = check_save_oracle(build, ghost, root)
+        comparison_exit = compare(build, ghost, root, args.repeat, editor=args.editor)
+        control_passed = check_save_oracle(build, ghost, root, editor=args.editor)
         return comparison_exit or int(not control_passed)
 
 

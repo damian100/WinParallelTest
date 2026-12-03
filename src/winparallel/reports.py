@@ -46,6 +46,8 @@ def summarize(run: Path, request: dict, pytest_code: int, seconds: float) -> int
     ]
     if workspace := request.get("workspace"):
         lines[2:2] = [f"Workspace `{workspace['id']}` · Run `{request['run_id']}`", ""]
+    if editor := request.get("editor"):
+        lines[2:2] = [f"편집기 `{editor}`", ""]
     for result in results:
         case = result["case"]
         links = [f"[판정]({case}/result.json)"]

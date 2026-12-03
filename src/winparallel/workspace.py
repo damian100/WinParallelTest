@@ -30,7 +30,8 @@ def file_digest(path: Path) -> str:
 def _git(root: Path, *args: str) -> str | None:
     try:
         result = subprocess.run(
-            ["git", "-C", str(root), *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            ["git", "--no-optional-locks", "-C", str(root), *args], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             encoding="utf-8", errors="replace", check=False, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -44,11 +45,12 @@ class Build:
     sha256: str
     original: Path
     archive: Path
+    origin: str = "import"
 
     def manifest(self) -> dict:
         return {
             "workspace_id": self.workspace_id, "sha256": self.sha256, "file": str(self.original),
-            "artifact": str(self.archive), "origin": "import", "source_commit": None,
+            "artifact": str(self.archive), "origin": self.origin, "source_commit": None,
         }
 
 
@@ -78,17 +80,19 @@ class Workspace:
 
     def manifest(self) -> dict:
         git_root = _git(self.root, "rev-parse", "--show-toplevel") if (self.root / ".git").exists() else None
+        status = _git(self.root, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none") if git_root else None
         return {
             "id": self.id, "root": str(self.root),
             "source": {
                 "directory": str(self.root), "kind": "git" if git_root else "directory", "git_root": git_root,
                 "commit": _git(self.root, "rev-parse", "--verify", "HEAD") if git_root else None,
                 "branch": _git(self.root, "symbolic-ref", "--short", "-q", "HEAD") if git_root else None,
+                "dirty": bool(status) if status is not None else None,
             },
             "runtime_root": str(self.state / "runtime"),
         }
 
-    def import_build(self, path: Path) -> Build:
+    def import_build(self, path: Path, *, source: Path | None = None, origin: str = "import") -> Build:
         original = path.resolve(strict=True)
         builds = self.state / "builds"
         builds.mkdir(exist_ok=True)
@@ -105,7 +109,7 @@ class Workspace:
             artifact = target / "artifact.zip"
             if not published and file_digest(artifact) != digest:
                 raise ValueError(f"The registered build does not match its SHA-256: {artifact}")
-        return Build(self.id, digest, original, artifact)
+        return Build(self.id, digest, source if source is not None else original, artifact, origin)
 
     def new_run(self, started: datetime, output: Path | None) -> Path:
         root = output.resolve() if output is not None else self.root / "runs"
@@ -124,6 +128,7 @@ class TestSession:
     workspace_id: str | None = None
     build_sha256: str | None = None
     run_id: str | None = None
+    editor: str | None = None
 
     @classmethod
     def from_request(cls, request: dict, run: Path, case: str):
@@ -132,15 +137,18 @@ class TestSession:
         return cls(
             request["sessions"][case], case, request["seeds"][case], run / case,
             Path(request["workspace"]["runtime_root"]), request["workspace"]["id"], request["build"]["sha256"],
-            request["run_id"],
+            request["run_id"], request.get("editor"),
         )
 
     @classmethod
-    def standalone(cls, case: str, seed: str, directory: Path):
-        return cls(uuid4().hex, case, seed, directory, directory)
+    def standalone(cls, case: str, seed: str, directory: Path, *, editor: str | None = None):
+        return cls(uuid4().hex, case, seed, directory, directory, editor=editor)
 
     def identity(self) -> dict:
-        return {
+        identity = {
             "workspace_id": self.workspace_id, "build_sha256": self.build_sha256,
             "run_id": self.run_id, "session_id": self.id,
         }
+        if self.editor is not None:
+            identity["editor"] = self.editor
+        return identity

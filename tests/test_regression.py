@@ -11,9 +11,11 @@ from zipfile import ZipFile
 
 import pytest
 
-from winparallel.cli import summarize
-from winparallel.evidence import Blocked
+from winparallel import classic_notepad
+from winparallel.cli import main, summarize
+from winparallel.evidence import Blocked, write_json
 from winparallel.notepad import CASES, unpack_portable
+from winparallel.workspace import TestSession as Session
 
 
 def build(path, behavior):
@@ -76,7 +78,7 @@ def test_three_workers_and_retest_only_the_lost_write(tmp_path, ghost):
         steps = [json.loads(line) for line in (directory / "steps.jsonl").read_text(encoding="utf-8").splitlines()]
         assert steps[0]["step"] == "backend" and steps[0]["name"] == "winparallel-contract-double"
         desktops.add(next(s["desktop"] for s in steps if s["step"] == "launch"))
-        assert steps[-1]["step"] == "desktop_closed"
+        assert steps[-1]["step"] == ("process_exited" if os.name == "nt" else "desktop_closed")
         assert (directory / "profile" / "shortcuts.xml").exists()
         if case == "save":
             assert any(s["step"] == "document_marked_saved" for s in steps)
@@ -121,6 +123,116 @@ def test_pre_workspace_report_retests_through_the_cli(tmp_path, ghost):
     assert report["cases"][0]["status"] == "PASS"
 
 
+def test_classic_retest_uses_the_original_editor_and_case(tmp_path, monkeypatch):
+    seed = "a1" * 16
+    prior = tmp_path / "previous.json"
+    write_json(prior, {
+        "schema": 2, "suite_version": 1, "editor": "classic-notepad",
+        "build": {"sha256": "a" * 64},
+        "cases": [{"case": "preserve-lf", "seed": seed, "status": "FAIL"}],
+    })
+    archive = tmp_path / "fixed.zip"
+    with ZipFile(archive, "w") as package:
+        package.writestr("notepad.exe", "fixture")
+
+    def worker(command, env, check):
+        assert command[-1].endswith("::test_document[preserve-lf]")
+        assert env["WP_EDITOR"] == "classic-notepad"
+        run = Path(env["WP_RUN_DIR"])
+        request = read(run / "request.json")
+        session = Session.from_request(request, run, "preserve-lf")
+        session.directory.mkdir()
+        write_json(session.directory / "result.json", {
+            **session.identity(), "case": session.case, "seed": session.seed, "status": "PASS",
+        })
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("winparallel.cli.subprocess.run", worker)
+    workspace = tmp_path / "integration"
+    args = ["retest", str(prior), "--build", str(archive), "--workspace", str(workspace)]
+    assert main(args) == 0
+    path, = (workspace / "runs").glob("*/report.json")
+    report = read(path)
+    assert report["editor"] == "classic-notepad"
+    assert report["seeds"] == {"preserve-lf": seed}
+    with pytest.raises(SystemExit) as mismatch:
+        main([*args, "--editor", "notepad++"])
+    assert mismatch.value.code == 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Classic Notepad is a Windows component")
+def test_classic_snapshot_preserves_resources_and_has_stable_bytes(tmp_path, monkeypatch):
+    system = tmp_path / "Windows" / "System32"
+    locale = system / "ko-KR"
+    locale.mkdir(parents=True)
+    exe = system / "notepad.exe"
+    exe.write_bytes(b"classic fixture")
+    (locale / "notepad.exe.mui").write_bytes(b"Korean resources")
+    monkeypatch.setenv("SystemRoot", str(system.parent))
+    first = tmp_path / "first.zip"
+    second = tmp_path / "second.zip"
+    assert classic_notepad.snapshot_system_build(first) == exe
+    classic_notepad.snapshot_system_build(second)
+    assert first.read_bytes() == second.read_bytes()
+    with ZipFile(first) as package:
+        assert package.read("notepad.exe") == b"classic fixture"
+        assert package.read("ko-KR/notepad.exe.mui") == b"Korean resources"
+
+
+def test_classic_document_title_can_hide_the_extension():
+    document = Path("wp-session.txt")
+    assert classic_notepad._matches_document("wp-session - Notepad", document)
+    assert classic_notepad._matches_document("wp-session.txt - Windows 메모장", document)
+    assert not classic_notepad._matches_document("wp-session-other - Notepad", document)
+
+
+def test_project_suite_runs_only_after_the_case_launches_and_checks_bytes(tmp_path, ghost, monkeypatch):
+    extension = tmp_path / "suite-fixture"
+    extension.mkdir()
+    (extension / "project_gui.py").write_text(
+        """from winparallel.notepad import exercise as save, prepare_profile, unpack_portable
+from winparallel.project import ProjectSuite
+
+async def exercise(desktop, app, case, seed, evidence):
+    if case == "project-save":
+        prepare_profile(evidence.directory / "profile", "save")
+        await save(desktop, app, "save", seed, evidence)
+
+SUITE = ProjectSuite(("project-save", "no-operation"), 3, unpack_portable, exercise)
+""", encoding="utf-8",
+    )
+    existing = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, (str(extension), existing))))
+    workspace = tmp_path / "project"
+    run_cli("run", "--editor", "python:project_gui", "--build", build(tmp_path / "app.zip", "working"),
+            "--workspace", workspace, "--ghost", ghost, "--jobs", 2, expected=2)
+    path, = (workspace / "runs").glob("*/report.json")
+    report = read(path)
+    assert report["editor"] == "python:project_gui" and report["suite_version"] == 3
+    assert [(case["case"], case["status"]) for case in report["cases"]] == [
+        ("project-save", "PASS"), ("no-operation", "BLOCKED"),
+    ]
+
+
+def test_retest_requires_explicit_selection_of_a_project_suite(tmp_path, monkeypatch, capsys):
+    marker = tmp_path / "imported"
+    (tmp_path / "foreign_gui.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n", encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    prior = tmp_path / "previous.json"
+    write_json(prior, {
+        "schema": 2, "editor": "python:foreign_gui", "suite_version": 1,
+        "build": {"sha256": "a" * 64},
+        "cases": [{"case": "save", "seed": "b" * 32, "status": "FAIL"}],
+    })
+    with pytest.raises(SystemExit) as rejected:
+        main(["retest", str(prior), "--build", str(build(tmp_path / "app.zip", "working"))])
+    assert rejected.value.code == 2
+    assert "Select the trusted project module explicitly" in capsys.readouterr().err
+    assert not marker.exists()
+
+
 def test_two_host_clients_keep_identical_cases_in_separate_workspaces(tmp_path, ghost, monkeypatch):
     monkeypatch.setenv("WP_EXPERIMENT_SEED", "shared-input")
     archive = build(tmp_path / "editor.zip", "working")
@@ -145,6 +257,97 @@ def test_two_host_clients_keep_identical_cases_in_separate_workspaces(tmp_path, 
         assert result["status"] == "PASS" and result["processes"][0]["session_id"] == result["session_id"]
 
 
+def test_verify_rebuilds_and_retests_only_failed_gui_cases_in_each_workspace(tmp_path, ghost):
+    workspace_a, workspace_b = tmp_path / "feature a", tmp_path / "feature b"
+    for root, behavior in ((workspace_a, "dropped-save"), (workspace_b, "working")):
+        root.mkdir()
+        (root / "app.txt").write_text(behavior, encoding="utf-8")
+        (root / "winparallel.toml").write_text(
+            '[commands]\nbuild = ["{python}", "build.py"]\ntest = ["{python}", "test_app.py"]\n'
+            '[gui]\neditor = "notepad++"\n', encoding="utf-8",
+        )
+        (root / "build.py").write_text(
+            'import os\nfrom pathlib import Path\nfrom zipfile import ZipFile\n'
+            'with ZipFile(os.environ["WINPARALLEL_ARTIFACT"], "w") as archive:\n'
+            '    archive.write(Path("app.txt"), "notepad++.exe")\n', encoding="utf-8",
+        )
+        (root / "test_app.py").write_text(
+            'from pathlib import Path\nassert Path("app.txt").read_text() in {"dropped-save", "working"}\n',
+            encoding="utf-8",
+        )
+    output = tmp_path / "shared reports"
+    (workspace_b / "winparallel.toml").write_text(
+        '[commands]\nbuild = ["{python}", "build.py", "{package_dir}"]\ntest = ["{python}", "test_app.py"]\n'
+        '[gui]\neditor = "notepad++"\n', encoding="utf-8",
+    )
+    (workspace_b / "build.py").write_text(
+        'import os, sys\nfrom pathlib import Path\n'
+        'directory = Path(sys.argv[1])\nassert directory == Path(os.environ["WINPARALLEL_PACKAGE_DIR"])\n'
+        '(directory / "notepad++.exe").write_bytes(Path("app.txt").read_bytes())\n'
+        '(directory / "lib").mkdir()\n(directory / "lib" / "resource.txt").write_bytes(b"resource")\n'
+        '(directory / "profiles").mkdir()\n',
+        encoding="utf-8",
+    )
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        a = clients.submit(run_cli, "verify", "--workspace", workspace_a, "--ghost", ghost, "--out", output, expected=1)
+        b = clients.submit(run_cli, "verify", "--workspace", workspace_b, "--ghost", ghost, "--out", output, expected=0)
+        a.result()
+        b.result()
+
+    reports = {Path(report["workspace"]["root"]): report for report in map(read, output.glob("*/verification.json"))}
+    assert reports[workspace_a]["status"] == "FAIL" and reports[workspace_b]["status"] == "PASS"
+    assert len({report["workspace"]["id"] for report in reports.values()}) == 2
+    assert all(report["stages"]["build"]["status"] == report["stages"]["test"]["status"] == "PASS"
+               for report in reports.values())
+    first_path = Path(reports[workspace_a]["stages"]["gui"]["report"])
+    first = read(first_path)
+    other = read(Path(reports[workspace_b]["stages"]["gui"]["report"]))
+    assert first["counts"] == {"PASS": 2, "FAIL": 1, "BLOCKED": 0}
+    assert first["build"]["file"] == reports[workspace_a]["stages"]["build"]["artifact"]
+    assert first["build"]["file"] != other["build"]["file"]
+    with ZipFile(other["build"]["file"]) as archive:
+        assert archive.read("lib/resource.txt") == b"resource"
+        assert archive.getinfo("profiles/").is_dir()
+    assert other["build"]["sha256"] == reports[workspace_b]["stages"]["build"]["sha256"]
+    assert set(first["sessions"].values()).isdisjoint(other["sessions"].values())
+
+    (workspace_a / "app.txt").write_text("working", encoding="utf-8")
+    run_cli("verify", "--workspace", workspace_a, "--ghost", ghost, "--retest-gui", first_path, expected=0)
+    retry_path, = (workspace_a / "runs").glob("*/verification.json")
+    retry = read(retry_path)
+    fixed = read(Path(retry["stages"]["gui"]["report"]))
+    assert retry["scope"] == "gui-failures" and retry["status"] == "PASS"
+    assert fixed["counts"] == {"PASS": 1, "FAIL": 0, "BLOCKED": 0}
+    assert fixed["seeds"] == {"save": first["seeds"]["save"]}
+    assert fixed["parent"]["report"] == str(first_path)
+    assert fixed["build"]["sha256"] != first["build"]["sha256"]
+
+
+def test_verify_requires_a_fresh_build_even_if_a_previous_archive_exists(tmp_path):
+    build(tmp_path / "app.zip", "working")
+    (tmp_path / "winparallel.toml").write_text(
+        '[commands]\nbuild = ["{python}", "-c", "pass"]\n[gui]\neditor = "notepad++"\n', encoding="utf-8",
+    )
+    run_cli("verify", "--workspace", tmp_path, expected=2)
+    report_path, = (tmp_path / "runs").glob("*/verification.json")
+    report = read(report_path)
+    assert report["status"] == "BLOCKED"
+    assert report["stages"]["build"]["status"] == "BLOCKED"
+    assert "WINPARALLEL_ARTIFACT" in report["stages"]["build"]["detail"]
+    assert report["stages"]["gui"]["status"] == "SKIPPED"
+
+
+def test_verify_records_a_functional_failure_and_its_log(tmp_path):
+    (tmp_path / "winparallel.toml").write_text('[commands]\ntest = ["{python}", "check.py"]\n', encoding="utf-8")
+    (tmp_path / "check.py").write_text('print("Unexpected result")\nraise SystemExit(2)\n', encoding="utf-8")
+    run_cli("verify", "--workspace", tmp_path, expected=1)
+    report_path, = (tmp_path / "runs").glob("*/verification.json")
+    report = read(report_path)
+    stage = report["stages"]["test"]
+    assert report["status"] == stage["status"] == "FAIL"
+    assert stage["exit_code"] == 2 and Path(stage["log"]).read_text().strip() == "Unexpected result"
+
+
 def test_changed_window_owner_blocks_input(tmp_path, ghost):
     archive = build(tmp_path / "owner.zip", "changed-owner")
     output = tmp_path / "runs"
@@ -155,6 +358,7 @@ def test_changed_window_owner_blocks_input(tmp_path, ghost):
     assert result["status"] == "BLOCKED" and "no longer owned" in result["detail"]
     steps = (report_path.parent / "save" / "steps.jsonl").read_text(encoding="utf-8")
     assert '"step": "type"' not in steps
+    assert '"step": "press"' not in steps
     assert '"step": "capture_unavailable"' in steps
 
 
@@ -164,6 +368,16 @@ def test_unconfirmed_process_cleanup_blocks_a_passing_file_check(tmp_path, ghost
     path, = (tmp_path / "runs").glob("*/report.json")
     result, = read(path)["cases"]
     assert result["status"] == "BLOCKED" and "cleanup" in result["detail"].lower()
+    assert result["processes"][0]["termination_confirmed"] is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows verifies the launched process handle")
+def test_reported_termination_without_process_exit_blocks_the_case(tmp_path, ghost):
+    run_cli("run", "--build", build(tmp_path / "app.zip", "false-cleanup"),
+            "--workspace", tmp_path, "--ghost", ghost, "--case", "save", "--jobs", 1, expected=2)
+    path, = (tmp_path / "runs").glob("*/report.json")
+    result = read(path)["cases"][0]
+    assert result["status"] == "BLOCKED" and "remained alive" in result["detail"]
     assert result["processes"][0]["termination_confirmed"] is False
 
 
