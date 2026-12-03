@@ -62,8 +62,8 @@ def resolve_suite(editor: str, *, allow_project: bool) -> EditorSuite:
 
     async def exercise(desktop, app, case, seed, evidence):
         await specification.exercise(desktop, app, case, seed, evidence)
-        if not evidence.processes or not evidence.file_checks:
-            raise Blocked("The project case must launch its app and check saved file bytes")
+        if not evidence.processes or not (evidence.file_checks or evidence.window_checks):
+            raise Blocked("The project case must launch its app and check saved file bytes or an owned window")
 
     async def run(archive, session, server):
         return await execute_session(

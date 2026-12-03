@@ -30,7 +30,8 @@ def file_digest(path: Path) -> str:
 def _git(root: Path, *args: str) -> str | None:
     try:
         result = subprocess.run(
-            ["git", "-C", str(root), *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            ["git", "--no-optional-locks", "-C", str(root), *args], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             encoding="utf-8", errors="replace", check=False, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -79,7 +80,7 @@ class Workspace:
 
     def manifest(self) -> dict:
         git_root = _git(self.root, "rev-parse", "--show-toplevel") if (self.root / ".git").exists() else None
-        status = _git(self.root, "status", "--porcelain") if git_root else None
+        status = _git(self.root, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none") if git_root else None
         return {
             "id": self.id, "root": str(self.root),
             "source": {

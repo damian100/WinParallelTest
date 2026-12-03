@@ -31,6 +31,7 @@ class Evidence:
         self.backend: dict | None = None
         self.processes: list[dict] = []
         self.file_checks = 0
+        self.window_checks = 0
         self.start = time.monotonic()
 
     def launched(self, pid: int, desktop: str, command: str) -> None:

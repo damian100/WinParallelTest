@@ -10,8 +10,8 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from .evidence import Blocked, Evidence
-from .gui import Window, WindowKey
+from .evidence import Blocked, Evidence, Mismatch
+from .gui import Window, WindowKey, WindowTimeout
 
 if os.name == "nt":
     import win32api
@@ -20,7 +20,10 @@ if os.name == "nt":
 
 
 async def call(session: ClientSession, tool: str, **arguments) -> dict:
-    response = await session.call_tool(tool, arguments)
+    # A cold process launch or its cleanup can outlast an ordinary window query.
+    # Keep the original lifecycle request in flight until its bounded deadline.
+    lifecycle_timeout = timedelta(seconds=60) if tool in {"ghost_desktop_launch", "ghost_desktop_close"} else None
+    response = await session.call_tool(tool, arguments, read_timeout_seconds=lifecycle_timeout)
     text = next((part.text for part in response.content if part.type == "text"), "")
     try:
         envelope = json.loads(text)
@@ -77,8 +80,28 @@ class Desktop:
                 return self.last_window
             if asyncio.get_running_loop().time() >= deadline:
                 self.evidence.record("window_timeout", waiting_for=label, owned_windows=windows)
-                raise Blocked(f"Timed out waiting for {label}")
+                raise WindowTimeout(f"Timed out waiting for {label}")
             await asyncio.sleep(0.1)
+
+    async def expect_window(
+        self, label: str, matches: Callable[[Window], bool], *, absent: bool = False,
+    ) -> WindowKey | None:
+        if self.pid is None:
+            raise Blocked("Launch the application before checking its windows")
+        try:
+            key = await self.observe(label, matches, absent=absent)
+            matched = True
+        except WindowTimeout:
+            key, matched = None, False
+        if os.name == "nt" and (
+            self.process is None or win32event.WaitForSingleObject(self.process, 0) != win32event.WAIT_TIMEOUT
+        ):
+            raise Blocked("The launched process was not alive at the window assertion")
+        self.evidence.record("check_window", label=label, expect_present=not absent, matched=matched, hwnd=key)
+        self.evidence.window_checks += 1
+        if not matched:
+            raise Mismatch(f"Window expectation failed: {label}")
+        return key
 
     async def owned_pid(self, hwnd: WindowKey) -> int:
         pid = self.pid

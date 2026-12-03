@@ -1,0 +1,20 @@
+[commands]
+build = ["powershell.exe", "-NoProfile", "-File", "tools/winparallel/build-host.ps1"]
+
+[ctest.host]
+build_dir = "out/winparallel-host"
+configuration = "Release"
+required = ["v3_code_notes", "pdb_provider_contract", "session_state_contract"]
+
+[ctest.desktop]
+build_dir = "out/winparallel-host"
+configuration = "Release"
+required = ["desktop_session_restore_contract"]
+
+[gui]
+editor = "python:winparallel_damian_gui"
+jobs = 1
+
+[resources]
+"ctest.desktop" = ["windows-desktop"]
+gui = ["windows-desktop"]

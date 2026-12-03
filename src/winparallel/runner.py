@@ -54,7 +54,7 @@ async def execute_session(archive: Path, session: TestSession, backend: BackendF
                     except Exception as capture_error:
                         evidence.record("capture_unavailable", reason=error_detail(capture_error))
                 else:
-                    status, detail = "PASS", "All expected file bytes observed"
+                    status, detail = "PASS", "All configured assertions passed"
     except Exception as error:  # Persist setup and teardown failures.
         problem = error_detail(error)
         evidence.record("setup_or_teardown_error", reason=problem)

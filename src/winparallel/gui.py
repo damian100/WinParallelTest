@@ -17,9 +17,16 @@ class Window:
     title: str
 
 
+class WindowTimeout(Blocked):
+    """A healthy GUI query did not observe the requested window condition in time."""
+
+
 class GuiSession(Protocol):
     async def launch(self, command: str) -> None: ...
     async def observe(
+        self, label: str, matches: Callable[[Window], bool], *, absent: bool = False,
+    ) -> WindowKey | None: ...
+    async def expect_window(
         self, label: str, matches: Callable[[Window], bool], *, absent: bool = False,
     ) -> WindowKey | None: ...
     async def type_text(self, window: WindowKey, text: str) -> None: ...

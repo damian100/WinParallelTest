@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from datetime import UTC, datetime
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
@@ -18,6 +19,7 @@ from .evidence import write_json
 from .notepad import new_seed
 from .reports import summarize
 from .suites import DEFAULT_EDITOR, EditorSuite, resolve_suite
+from .verify import verify_workspace
 from .workspace import Workspace
 
 
@@ -98,21 +100,31 @@ def run_tests(args) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Windows editor GUI regression tests")
+    parser = argparse.ArgumentParser(description="Worktree build, functional, and Windows GUI verification")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="Test an editor in isolated sessions")
     run.add_argument("--case", action="append", help="Select a case ID from the suite (repeatable)")
     retest = commands.add_parser("retest", help="Repeat FAIL cases from a prior report")
     retest.add_argument("report", type=Path)
+    verify = commands.add_parser("verify", help="Run the checks configured in the worktree's winparallel.toml")
+    verify.add_argument("--retest-gui", type=Path, metavar="REPORT", help="Repeat the prior GUI FAIL cases with a fresh build")
+    verify.add_argument("--expected-commit", help="Verify a clean checkout at this full Git commit before and after testing")
     for command in (run, retest):
         command.add_argument("--editor", help="Editor suite: notepad++, classic-notepad, or python:<module>")
         command.add_argument("--build", type=Path, help="Editor ZIP (classic Notepad can use the installed executable)")
-        command.add_argument("--ghost", default=os.environ.get("WP_GHOST", "ghost-mcp"), help="Ghost stdio server executable")
         command.add_argument("--jobs", choices=(1, 2, 3), type=int, default=3)
+    for command in (run, retest, verify):
+        command.add_argument("--ghost", default=os.environ.get("WP_GHOST", "ghost-mcp"), help="Ghost stdio server executable")
         command.add_argument("--workspace", type=Path, default=Path.cwd(), help="Source checkout or local test workspace")
         command.add_argument("--out", type=Path, help="Report directory (default: WORKSPACE/runs)")
     args = parser.parse_args(argv)
     try:
+        if args.command == "verify":
+            _, report = verify_workspace(
+                args.workspace, args.out, args.ghost, args.retest_gui, notify=partial(print, flush=True),
+                expected_commit=args.expected_commit,
+            )
+            return report["exit_code"]
         return run_tests(args)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(2, f"winparallel: {error}\n")

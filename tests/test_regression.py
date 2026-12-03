@@ -257,6 +257,97 @@ def test_two_host_clients_keep_identical_cases_in_separate_workspaces(tmp_path, 
         assert result["status"] == "PASS" and result["processes"][0]["session_id"] == result["session_id"]
 
 
+def test_verify_rebuilds_and_retests_only_failed_gui_cases_in_each_workspace(tmp_path, ghost):
+    workspace_a, workspace_b = tmp_path / "feature a", tmp_path / "feature b"
+    for root, behavior in ((workspace_a, "dropped-save"), (workspace_b, "working")):
+        root.mkdir()
+        (root / "app.txt").write_text(behavior, encoding="utf-8")
+        (root / "winparallel.toml").write_text(
+            '[commands]\nbuild = ["{python}", "build.py"]\ntest = ["{python}", "test_app.py"]\n'
+            '[gui]\neditor = "notepad++"\n', encoding="utf-8",
+        )
+        (root / "build.py").write_text(
+            'import os\nfrom pathlib import Path\nfrom zipfile import ZipFile\n'
+            'with ZipFile(os.environ["WINPARALLEL_ARTIFACT"], "w") as archive:\n'
+            '    archive.write(Path("app.txt"), "notepad++.exe")\n', encoding="utf-8",
+        )
+        (root / "test_app.py").write_text(
+            'from pathlib import Path\nassert Path("app.txt").read_text() in {"dropped-save", "working"}\n',
+            encoding="utf-8",
+        )
+    output = tmp_path / "shared reports"
+    (workspace_b / "winparallel.toml").write_text(
+        '[commands]\nbuild = ["{python}", "build.py", "{package_dir}"]\ntest = ["{python}", "test_app.py"]\n'
+        '[gui]\neditor = "notepad++"\n', encoding="utf-8",
+    )
+    (workspace_b / "build.py").write_text(
+        'import os, sys\nfrom pathlib import Path\n'
+        'directory = Path(sys.argv[1])\nassert directory == Path(os.environ["WINPARALLEL_PACKAGE_DIR"])\n'
+        '(directory / "notepad++.exe").write_bytes(Path("app.txt").read_bytes())\n'
+        '(directory / "lib").mkdir()\n(directory / "lib" / "resource.txt").write_bytes(b"resource")\n'
+        '(directory / "profiles").mkdir()\n',
+        encoding="utf-8",
+    )
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        a = clients.submit(run_cli, "verify", "--workspace", workspace_a, "--ghost", ghost, "--out", output, expected=1)
+        b = clients.submit(run_cli, "verify", "--workspace", workspace_b, "--ghost", ghost, "--out", output, expected=0)
+        a.result()
+        b.result()
+
+    reports = {Path(report["workspace"]["root"]): report for report in map(read, output.glob("*/verification.json"))}
+    assert reports[workspace_a]["status"] == "FAIL" and reports[workspace_b]["status"] == "PASS"
+    assert len({report["workspace"]["id"] for report in reports.values()}) == 2
+    assert all(report["stages"]["build"]["status"] == report["stages"]["test"]["status"] == "PASS"
+               for report in reports.values())
+    first_path = Path(reports[workspace_a]["stages"]["gui"]["report"])
+    first = read(first_path)
+    other = read(Path(reports[workspace_b]["stages"]["gui"]["report"]))
+    assert first["counts"] == {"PASS": 2, "FAIL": 1, "BLOCKED": 0}
+    assert first["build"]["file"] == reports[workspace_a]["stages"]["build"]["artifact"]
+    assert first["build"]["file"] != other["build"]["file"]
+    with ZipFile(other["build"]["file"]) as archive:
+        assert archive.read("lib/resource.txt") == b"resource"
+        assert archive.getinfo("profiles/").is_dir()
+    assert other["build"]["sha256"] == reports[workspace_b]["stages"]["build"]["sha256"]
+    assert set(first["sessions"].values()).isdisjoint(other["sessions"].values())
+
+    (workspace_a / "app.txt").write_text("working", encoding="utf-8")
+    run_cli("verify", "--workspace", workspace_a, "--ghost", ghost, "--retest-gui", first_path, expected=0)
+    retry_path, = (workspace_a / "runs").glob("*/verification.json")
+    retry = read(retry_path)
+    fixed = read(Path(retry["stages"]["gui"]["report"]))
+    assert retry["scope"] == "gui-failures" and retry["status"] == "PASS"
+    assert fixed["counts"] == {"PASS": 1, "FAIL": 0, "BLOCKED": 0}
+    assert fixed["seeds"] == {"save": first["seeds"]["save"]}
+    assert fixed["parent"]["report"] == str(first_path)
+    assert fixed["build"]["sha256"] != first["build"]["sha256"]
+
+
+def test_verify_requires_a_fresh_build_even_if_a_previous_archive_exists(tmp_path):
+    build(tmp_path / "app.zip", "working")
+    (tmp_path / "winparallel.toml").write_text(
+        '[commands]\nbuild = ["{python}", "-c", "pass"]\n[gui]\neditor = "notepad++"\n', encoding="utf-8",
+    )
+    run_cli("verify", "--workspace", tmp_path, expected=2)
+    report_path, = (tmp_path / "runs").glob("*/verification.json")
+    report = read(report_path)
+    assert report["status"] == "BLOCKED"
+    assert report["stages"]["build"]["status"] == "BLOCKED"
+    assert "WINPARALLEL_ARTIFACT" in report["stages"]["build"]["detail"]
+    assert report["stages"]["gui"]["status"] == "SKIPPED"
+
+
+def test_verify_records_a_functional_failure_and_its_log(tmp_path):
+    (tmp_path / "winparallel.toml").write_text('[commands]\ntest = ["{python}", "check.py"]\n', encoding="utf-8")
+    (tmp_path / "check.py").write_text('print("Unexpected result")\nraise SystemExit(2)\n', encoding="utf-8")
+    run_cli("verify", "--workspace", tmp_path, expected=1)
+    report_path, = (tmp_path / "runs").glob("*/verification.json")
+    report = read(report_path)
+    stage = report["stages"]["test"]
+    assert report["status"] == stage["status"] == "FAIL"
+    assert stage["exit_code"] == 2 and Path(stage["log"]).read_text().strip() == "Unexpected result"
+
+
 def test_changed_window_owner_blocks_input(tmp_path, ghost):
     archive = build(tmp_path / "owner.zip", "changed-owner")
     output = tmp_path / "runs"
