@@ -18,6 +18,7 @@ class App:
         self.window_reads = 0
         self.desktop = None
         self.document = None
+        self.fault = None
 
     def tool(self, name, args):
         if name == "ghost_focus_policy":
@@ -27,7 +28,7 @@ class App:
             return {"id": self.desktop, "real_input_supported": False}
         if name == "ghost_desktop_close":
             assert args["id"] == self.desktop
-            return {"ok": True, "terminated_pids": [self.pid]}
+            return {"ok": True, "terminated_pids": [] if self.fault == "uncertain-cleanup" else [self.pid]}
         assert args["desktop"] == self.desktop
         if name == "ghost_desktop_launch":
             match = re.fullmatch(r'(.+) -multiInst -nosession -noPlugin -settingsDir="([^"]+)" "([^"]+)"', args["command"])
@@ -97,7 +98,7 @@ def serve():
                 value = app.tool(params["name"], params["arguments"])
                 envelope = {"ok": True, "data": value, "foreground": {"hwnd": 0, "title": ""}, "ms": 1}
                 result = {"content": [{"type": "text", "text": json.dumps(envelope)}]}
-            except Exception as exc:
+            except (AssertionError, KeyError, OSError, ValueError) as exc:
                 envelope = {"ok": False, "data": None, "error": repr(exc), "error_code": -32000}
                 result = {"isError": True, "content": [{"type": "text", "text": json.dumps(envelope)}]}
         else:

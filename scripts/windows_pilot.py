@@ -21,7 +21,6 @@ from zipfile import ZipFile
 from winparallel.evidence import write_json
 from winparallel.notepad import CASES, prepare_profile, run_case
 
-
 NPP = "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.portable.x64.zip"
 GHOST = "https://github.com/NORTHTEKDevs/ghost/releases/download/v0.24.8/ghost-windows-x64.zip"
 NPP_SHA256 = "cbcefa34677e10fe6dd19802f7d6b3b9860cd6de62afeaae7680e09c51b47779"
@@ -54,19 +53,21 @@ def measure(command, env, directory):
     previous = desktop_sample()
     samples = focus_changes = cursor_changes = 0
     start = time.monotonic()
-    with (directory / "console.log").open("w", encoding="utf-8") as log:
-        with subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT) as proc:
-            while True:
-                current = desktop_sample()
-                if current is not None:
-                    samples += 1
-                    if previous is not None:
-                        focus_changes += current[0] != previous[0]
-                        cursor_changes += current[1] != previous[1]
-                previous = current
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.05)
+    with (
+        (directory / "console.log").open("w", encoding="utf-8") as log,
+        subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT) as proc,
+    ):
+        while True:
+            current = desktop_sample()
+            if current is not None:
+                samples += 1
+                if previous is not None:
+                    focus_changes += current[0] != previous[0]
+                    cursor_changes += current[1] != previous[1]
+            previous = current
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
     return {
         "command_exit": proc.returncode, "wall_seconds": round(time.monotonic() - start, 3),
         "desktop_samples": samples, "focus_changes": focus_changes if samples else None,
@@ -93,7 +94,8 @@ def compare(build, ghost, root, repeats):
             directory.mkdir()
             if mode == "runner-3":
                 command = [sys.executable, "-m", "winparallel", "run", "--build", str(build),
-                           "--ghost", str(ghost), "--jobs", "3", "--out", str(directory / "runs")]
+                           "--ghost", str(ghost), "--jobs", "3", "--workspace", str(root / "workspace"),
+                           "--out", str(directory / "runs")]
             else:
                 command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                            "--basetemp", str(directory / "work"), "--pyargs", "winparallel.pilot"]

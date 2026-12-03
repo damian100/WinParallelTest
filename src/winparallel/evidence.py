@@ -1,6 +1,7 @@
 import json
 import time
 from pathlib import Path
+from uuid import uuid4
 
 
 class Blocked(Exception):
@@ -24,10 +25,18 @@ def error_detail(error: Exception) -> str:
 
 
 class Evidence:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, session_id: str):
         self.directory = directory
+        self.session_id = session_id
         self.backend: dict | None = None
+        self.processes: list[dict] = []
         self.start = time.monotonic()
+
+    def launched(self, pid: int, desktop: str, command: str) -> None:
+        process = {"id": uuid4().hex, "session_id": self.session_id, "pid": pid,
+                   "desktop": desktop, "termination_confirmed": False}
+        self.processes.append(process)
+        self.record("launch", process_id=process["id"], pid=pid, desktop=desktop, command=command)
 
     def record(self, step: str, **details) -> None:
         entry = {"seconds": round(time.monotonic() - self.start, 3), "step": step, **details}

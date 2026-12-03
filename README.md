@@ -2,6 +2,8 @@
 
 Notepad++에서 저장이 끝났다고 표시한 시점에 파일 바이트를 읽어 검증하는 Windows 회귀 테스트 파일럿이다. 이전 보고서를 지정하면 실패했던 케이스만 새 빌드에서 같은 입력으로 다시 실행한다. [개정 기획서](docs/기획서.md)
 
+현재 단계는 Workspace별 병렬 GUI 테스트다. 장기적으로는 각 에이전트의 소스 수정과 빌드부터 통합 후보의 회귀 검사까지 연결한다. [개발 로드맵](docs/로드맵.md)
+
 ## Windows에서 첫 실험
 
 로그인한 Windows x64 PC와 Python 3.12 이상이 필요하다. 저장소 또는 소스 ZIP을 푼 폴더에서 PowerShell로 실행한다.
@@ -36,12 +38,22 @@ GitHub에 소스를 올린 뒤에는 **Actions → Windows pilot → Run workflo
 & $python -m winparallel run --build $build --ghost $ghost --case save
 ~~~
 
+기본 Workspace는 명령을 실행한 디렉터리다. Codex나 Claude Code가 이미 준비한 worktree가 있으면 그 루트를 명시한다. 별도의 Git 준비 없이 일반 폴더를 테스트 전용 Workspace로 쓸 수도 있다.
+
+~~~powershell
+& $python -m winparallel run --workspace "C:\src\editor-feature-a" --build $build --ghost $ghost --jobs 3
+~~~
+
+각 Workspace의 `.winparallel`에는 식별자, SHA-256별 포터블 ZIP, 세션 전용 임시 실행 환경이 있다. 종료 시 임시 앱을 정리하고 등록한 ZIP은 보관한다. `runs` 아래에는 프로필·작업 파일·증거가 남는다. `--out`은 이 보고서 경로를 바꾼다. 기존 저장소에 연결할 때에는 `.winparallel/`과 실행 결과 폴더를 Git 제외 목록에 두면 된다.
+
 첫 명령이 출력한 `report.json` 경로와 새 빌드를 재검증 명령에 전달한다. 새 실행은 이전 FAIL의 입력 표식을 복원하고 양쪽 빌드의 해시를 기록한다. 이전 실행의 결과와 프로필은 조사할 수 있도록 보존한다.
 
 ~~~powershell
 $prior = "C:\qa\runs\<첫 실행 ID>\report.json"
 & $python -m winparallel retest $prior --build "C:\qa\fixed.portable.zip" --ghost $ghost
 ~~~
+
+재검증을 다른 Workspace에서 실행하려면 같은 명령에 `--workspace`를 추가한다. 보고서가 이전 Workspace·Run·빌드를 가리키고 이번 세션은 새 ID를 받는다. 초기 schema 1 보고서도 재검증 입력으로 읽는다. schema 2 보고서에는 소스 checkout의 관측 HEAD와 외부 ZIP의 출처가 별도 필드로 남는다.
 
 | 케이스 | 실제로 확인하는 것 |
 |---|---|

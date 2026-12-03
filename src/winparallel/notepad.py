@@ -4,16 +4,18 @@ import os
 import subprocess
 import tempfile
 import time
+from functools import partial
 from pathlib import Path, PureWindowsPath
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from zipfile import ZipFile
 
 from .evidence import Blocked, Evidence, Mismatch, error_detail
-from .ghost import Desktop, hidden_desktop
-
+from .gui import BackendFactory, GuiSession
+from .workspace import TestSession
 
 CASES = ("save", "convert-lf", "cancel-save-as")
 SUITE_VERSION = 1
+CASE_TIMEOUT_SECONDS = 90
 
 
 def new_seed(case: str) -> str:
@@ -57,7 +59,7 @@ def prepare_profile(profile: Path, case: str) -> None:
     )
 
 
-async def exercise(desktop: Desktop, app: Path, case: str, token: str, evidence: Evidence) -> None:
+async def exercise(desktop: GuiSession, app: Path, case: str, token: str, evidence: Evidence) -> None:
     profile = evidence.directory / "profile"
     document = evidence.directory / f"wp-{token}.txt"
     marker = f"winparallel-{token}"
@@ -70,58 +72,74 @@ async def exercise(desktop: Desktop, app: Path, case: str, token: str, evidence:
     # Notepad++ parses the quotes after '=' in -settingsDir itself.
     executable = subprocess.list2cmdline([str(app)])
     await desktop.launch(f'{executable} -multiInst -nosession -noPlugin -settingsDir="{profile}" "{document}"')
-    main = await desktop.observe("document_open", lambda w: document.name in w["title"] and "Notepad++" in w["title"])
+    main = await desktop.observe("document_open", lambda w: document.name in w.title and "Notepad++" in w.title)
+    if main is None:
+        raise Blocked("No owned document window was identified")
 
     if case == "convert-lf":
-        await desktop.to_window("press", main, key="F9")
+        await desktop.press_key(main, "F9")
     else:
-        await desktop.to_window("type", main, text=marker)
-    await desktop.observe("document_modified", lambda w: w["hwnd"] == main and w["title"].startswith("*"))
+        await desktop.type_text(main, marker)
+    await desktop.observe("document_modified", lambda w: w.key == main and w.title.startswith("*"))
 
     if case == "cancel-save-as":
-        await desktop.to_window("press", main, key="F9")
+        await desktop.press_key(main, "F9")
         dialog = await desktop.observe(
-            "save_as_open", lambda w: w["hwnd"] != main
-            and w["title"].strip().rstrip(".…").casefold() in {"save as", "다른 이름으로 저장"},
+            "save_as_open", lambda w: w.key != main
+            and w.title.strip().rstrip(".…").casefold() in {"save as", "다른 이름으로 저장"},
         )
-        await desktop.to_window("press", dialog, key="Escape")
-        await desktop.observe("save_as_closed", lambda w: w["hwnd"] == dialog, absent=True)
+        if dialog is None:
+            raise Blocked("No owned Save As dialog was identified")
+        await desktop.press_key(dialog, "Escape")
+        await desktop.observe("save_as_closed", lambda w: w.key == dialog, absent=True)
         evidence.expect_bytes(document, original)
-        await desktop.observe("edit_retained", lambda w: w["hwnd"] == main and w["title"].startswith("*"))
+        await desktop.observe("edit_retained", lambda w: w.key == main and w.title.startswith("*"))
 
-    await desktop.to_window("press", main, key="F6")
+    await desktop.press_key(main, "F6")
     await desktop.observe(
         "document_marked_saved",
-        lambda w: w["hwnd"] == main and document.name in w["title"] and not w["title"].startswith("*"),
+        lambda w: w.key == main and document.name in w.title and not w.title.startswith("*"),
     )
     evidence.expect_bytes(document, expected)
 
 
 async def run_case(archive: Path, server: str, case: str, seed: str, directory: Path,
                    *, configure_profile=prepare_profile) -> dict:
-    evidence = Evidence(directory)
+    """Direct Ghost baseline, also used by the native save control."""
+    from .ghost import hidden_desktop
+
+    session = TestSession.standalone(case, seed, directory)
+    return await run_session(archive, session, partial(hidden_desktop, server), configure_profile=configure_profile)
+
+
+async def run_session(archive: Path, session: TestSession, backend: BackendFactory,
+                      *, configure_profile=prepare_profile) -> dict:
+    case, seed, directory = session.case, session.seed, session.directory
+    evidence = Evidence(directory, session.id)
     status, detail = "BLOCKED", "The case did not finish"
     try:
-        with tempfile.TemporaryDirectory(prefix="wp-app-") as temporary:
+        session.runtime_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=session.id[:12] + "-", dir=session.runtime_root) as temporary:
             app = unpack_portable(archive, Path(temporary))
-            async with hidden_desktop(server, app, evidence) as desktop:
+            async with backend(app, evidence) as desktop:
+                deadline = asyncio.timeout(CASE_TIMEOUT_SECONDS)
                 try:
-                    async with asyncio.timeout(90):
+                    async with deadline:
                         profile = directory / "profile"
                         configure_profile(profile, case)
                         shortcut_hash = hashlib.sha256((profile / "shortcuts.xml").read_bytes()).hexdigest()
                         evidence.record("profile_prepared", shortcuts_sha256=shortcut_hash)
                         await exercise(desktop, app, case, seed, evidence)
-                except Exception as error:
+                except Exception as error:  # noqa: BLE001 -- classify adapter errors at the session boundary
                     status = "FAIL" if isinstance(error, Mismatch) else "BLOCKED"
-                    detail = error_detail(error)
+                    detail = f"{case} exceeded {CASE_TIMEOUT_SECONDS} s" if deadline.expired() else error_detail(error)
                     try:
                         await desktop.capture_failure()
-                    except Exception as capture_error:
+                    except Exception as capture_error:  # noqa: BLE001 -- retain the original verdict
                         evidence.record("capture_unavailable", reason=error_detail(capture_error))
                 else:
                     status, detail = "PASS", "All expected file bytes observed"
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 -- persist setup and teardown failures from any backend
         problem = error_detail(error)
         evidence.record("setup_or_teardown_error", reason=problem)
         if status == "FAIL":
@@ -130,6 +148,7 @@ async def run_case(archive: Path, server: str, case: str, seed: str, directory: 
             detail = f"{detail} | {problem}" if detail != "The case did not finish" else problem
             status = "BLOCKED"
     return {
-        "case": case, "seed": seed, "status": status, "detail": detail, "backend": evidence.backend,
+        **session.identity(), "case": case, "seed": seed, "status": status, "detail": detail,
+        "backend": evidence.backend, "processes": evidence.processes,
         "seconds": round(time.monotonic() - evidence.start, 3),
     }

@@ -5,6 +5,7 @@ import runpy
 import shlex
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -36,7 +37,7 @@ def ghost(tmp_path):
 
 def run_cli(*args, expected):
     command = [sys.executable, "-m", "winparallel", *map(str, args)]
-    proc = subprocess.run(command, capture_output=True, text=True, timeout=100)
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=100, check=False)
     assert proc.returncode == expected, (proc.stdout, proc.stderr)
     return proc.stdout
 
@@ -49,7 +50,9 @@ def test_three_workers_and_retest_only_the_lost_write(tmp_path, ghost):
     broken = build(tmp_path / "broken.zip", "dropped-save")
     fixed = build(tmp_path / "fixed.zip", "working")
     output = tmp_path / "first run"
-    run_cli("run", "--build", broken, "--ghost", ghost, "--out", output, "--jobs", 3, expected=1)
+    first_workspace = tmp_path / "feature-a"
+    run_cli("run", "--build", broken, "--ghost", ghost, "--out", output, "--jobs", 3,
+            "--workspace", first_workspace, expected=1)
     report_path, = output.glob("*/report.json")
     before = report_path.read_bytes()
     report = read(report_path)
@@ -57,9 +60,19 @@ def test_three_workers_and_retest_only_the_lost_write(tmp_path, ghost):
     assert [r["case"] for r in report["cases"] if r["status"] == "FAIL"] == ["save"]
     assert report["build"]["sha256"] == hashlib.sha256(broken.read_bytes()).hexdigest()
     assert len(set(report["seeds"].values())) == 3
+    assert len(set(report["sessions"].values())) == 3
+    assert Path(report["build"]["artifact"]).read_bytes() == broken.read_bytes()
+    assert Path(report["build"]["artifact"]).is_relative_to(first_workspace)
+    assert not list(Path(report["workspace"]["runtime_root"]).iterdir())
     desktops = set()
     for case in CASES:
         directory = report_path.parent / case
+        result = read(directory / "result.json")
+        assert result["workspace_id"] == report["workspace"]["id"] == report["build"]["workspace_id"]
+        assert result["build_sha256"] == report["build"]["sha256"]
+        assert result["session_id"] == report["sessions"][case]
+        process, = result["processes"]
+        assert process["session_id"] == result["session_id"] and process["termination_confirmed"] is True
         steps = [json.loads(line) for line in (directory / "steps.jsonl").read_text(encoding="utf-8").splitlines()]
         assert steps[0]["step"] == "backend" and steps[0]["name"] == "winparallel-contract-double"
         desktops.add(next(s["desktop"] for s in steps if s["step"] == "launch"))
@@ -76,28 +89,82 @@ def test_three_workers_and_retest_only_the_lost_write(tmp_path, ghost):
     assert len(desktops) == 3
 
     output = tmp_path / "second run"
-    run_cli("retest", report_path, "--build", fixed, "--ghost", ghost, "--out", output, expected=0)
+    run_cli("retest", report_path, "--build", fixed, "--ghost", ghost, "--out", output,
+            "--workspace", tmp_path / "integration", expected=0)
     new_path, = output.glob("*/report.json")
     new = read(new_path)
     assert new["counts"] == {"PASS": 1, "FAIL": 0, "BLOCKED": 0}
     assert new["seeds"] == {"save": report["seeds"]["save"]}
     assert new["parent"]["build_sha256"] == report["build"]["sha256"] != new["build"]["sha256"]
     assert new["parent"]["report"] == str(report_path)
+    assert new["sessions"]["save"] != report["sessions"]["save"]
+    assert new["parent"]["workspace_id"] == report["workspace"]["id"] != new["workspace"]["id"]
     assert report_path.read_bytes() == before
     run_cli("retest", new_path, "--build", fixed, "--out", output, expected=2)
     assert len(list(output.iterdir())) == 1
 
 
+def test_pre_workspace_report_retests_through_the_cli(tmp_path, ghost):
+    seed = "0123" * 8
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({
+        "schema": 1, "suite_version": 1, "build": {"sha256": "a" * 64},
+        "cases": [{"case": "save", "seed": seed, "status": "FAIL"}],
+    }), encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    run_cli("retest", legacy, "--build", build(tmp_path / "new.zip", "working"),
+            "--ghost", ghost, "--workspace", workspace, "--jobs", 1, expected=0)
+    path, = (workspace / "runs").glob("*/report.json")
+    report = read(path)
+    assert report["schema"] == 2 and report["seeds"] == {"save": seed}
+    assert report["parent"]["workspace_id"] is None
+    assert report["cases"][0]["status"] == "PASS"
+
+
+def test_two_host_clients_keep_identical_cases_in_separate_workspaces(tmp_path, ghost, monkeypatch):
+    monkeypatch.setenv("WP_EXPERIMENT_SEED", "shared-input")
+    archive = build(tmp_path / "editor.zip", "working")
+    output = tmp_path / "reports"
+
+    def invoke(workspace):
+        run_cli("run", "--workspace", workspace, "--build", archive, "--ghost", ghost,
+                "--out", output, "--case", "save", "--jobs", 1, expected=0)
+
+    roots = [tmp_path / "agent-a", tmp_path / "agent-b"]
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        list(clients.map(invoke, roots))
+    reports = [read(path) for path in output.glob("*/report.json")]
+    assert {Path(r["workspace"]["root"]) for r in reports} == set(roots)
+    assert len({r["seeds"]["save"] for r in reports}) == 1
+    assert len({r["build"]["sha256"] for r in reports}) == 1
+    assert len({r["build"]["artifact"] for r in reports}) == 2
+    assert len({r["workspace"]["id"] for r in reports}) == 2
+    assert len({r["sessions"]["save"] for r in reports}) == 2
+    for report in reports:
+        result = report["cases"][0]
+        assert result["status"] == "PASS" and result["processes"][0]["session_id"] == result["session_id"]
+
+
 def test_changed_window_owner_blocks_input(tmp_path, ghost):
     archive = build(tmp_path / "owner.zip", "changed-owner")
     output = tmp_path / "runs"
-    run_cli("run", "--build", archive, "--ghost", ghost, "--out", output, "--jobs", 1, "--case", "save", expected=2)
+    run_cli("run", "--build", archive, "--ghost", ghost, "--out", output, "--jobs", 1, "--case", "save",
+            "--workspace", tmp_path, expected=2)
     report_path, = output.glob("*/report.json")
     result, = read(report_path)["cases"]
     assert result["status"] == "BLOCKED" and "no longer owned" in result["detail"]
     steps = (report_path.parent / "save" / "steps.jsonl").read_text(encoding="utf-8")
     assert '"step": "type"' not in steps
     assert '"step": "capture_unavailable"' in steps
+
+
+def test_unconfirmed_process_cleanup_blocks_a_passing_file_check(tmp_path, ghost):
+    run_cli("run", "--build", build(tmp_path / "app.zip", "uncertain-cleanup"),
+            "--workspace", tmp_path, "--ghost", ghost, "--case", "save", "--jobs", 1, expected=2)
+    path, = (tmp_path / "runs").glob("*/report.json")
+    result, = read(path)["cases"]
+    assert result["status"] == "BLOCKED" and "cleanup" in result["detail"].lower()
+    assert result["processes"][0]["termination_confirmed"] is False
 
 
 def test_comparison_drives_the_same_cases_and_inputs(tmp_path, ghost):
