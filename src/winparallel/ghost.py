@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import os
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -11,6 +12,11 @@ from mcp.client.stdio import stdio_client
 
 from .evidence import Blocked, Evidence
 from .gui import Window, WindowKey
+
+if os.name == "nt":
+    import win32api
+    import win32con
+    import win32event
 
 
 async def call(session: ClientSession, tool: str, **arguments) -> dict:
@@ -34,7 +40,9 @@ class Desktop:
         self.session = session
         self.id = desktop_id
         self.evidence = evidence
+        self.native_name: str | None = None
         self.pid = None
+        self.process = None
         self.last_window = None
 
     async def launch(self, command: str) -> None:
@@ -43,6 +51,9 @@ class Desktop:
             raise Blocked("Ghost could not confirm the hidden launch and PID")
         self.pid = launch["pid"]
         self.evidence.launched(self.pid, self.id, command)
+        if os.name == "nt":
+            # Hold the launched process across shutdown, even if its PID is reused.
+            self.process = win32api.OpenProcess(win32con.SYNCHRONIZE, False, self.pid)
 
     async def windows(self) -> list[dict]:
         reply = await call(self.session, "ghost_desktop_windows", desktop=self.id)
@@ -69,10 +80,17 @@ class Desktop:
                 raise Blocked(f"Timed out waiting for {label}")
             await asyncio.sleep(0.1)
 
-    async def to_window(self, action: str, hwnd: WindowKey, **arguments) -> dict:
-        if not any(w["hwnd"] == hwnd for w in await self.windows()):
+    async def owned_pid(self, hwnd: WindowKey) -> int:
+        pid = self.pid
+        if pid is None or not any(w["hwnd"] == hwnd for w in await self.windows()):
             raise Blocked(f"Window {hwnd} is no longer owned by PID {self.pid} on {self.id}")
+        if self.process is not None and win32event.WaitForSingleObject(self.process, 0) != win32event.WAIT_TIMEOUT:
+            raise Blocked(f"The process launched as PID {pid} has exited")
         self.last_window = hwnd
+        return pid
+
+    async def to_window(self, action: str, hwnd: WindowKey, **arguments) -> dict:
+        await self.owned_pid(hwnd)
         self.evidence.record(action, hwnd=hwnd, **arguments)
         return await call(self.session, f"ghost_desktop_{action}", desktop=self.id, hwnd=hwnd, **arguments)
 
@@ -92,9 +110,33 @@ class Desktop:
             raise Blocked("Ghost returned an invalid PNG")
         (self.evidence.directory / "failure.png").write_bytes(image)
 
+    async def close(self) -> None:
+        try:
+            closed = await call(self.session, "ghost_desktop_close", id=self.id)
+            self.evidence.record("desktop_closed", **closed)
+            if closed.get("ok") is not True or (
+                self.pid is not None and self.pid not in closed.get("terminated_pids", [])
+            ):
+                raise Blocked("Ghost could not confirm application cleanup")
+            if self.pid is not None and os.name == "nt":
+                if self.process is None:
+                    raise Blocked(f"No tracked Windows process handle for PID {self.pid}")
+                deadline = asyncio.get_running_loop().time() + 5
+                while win32event.WaitForSingleObject(self.process, 0) != win32event.WAIT_OBJECT_0:
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise Blocked(f"PID {self.pid} remained alive after Ghost reported termination")
+                    await asyncio.sleep(0.05)
+                self.evidence.record("process_exited", pid=self.pid)
+            for process in self.evidence.processes:
+                process["termination_confirmed"] = True
+        finally:
+            if self.process is not None:
+                self.process.Close()
+                self.process = None
+
 
 @asynccontextmanager
-async def hidden_desktop(server: str, app: Path, evidence: Evidence):
+async def hidden_desktop(server: str, app: Path, evidence: Evidence, *, desktop_class=Desktop):
     parameters = StdioServerParameters(command=server, env={
         "GHOST_FOCUS_LOCK": "on", "GHOST_FOCUS_POLICY": "background",
         "GHOST_SHELL": "off", "GHOST_SHELL_WARM": "off", "GHOST_LAUNCH_ALLOW": str(app),
@@ -110,19 +152,14 @@ async def hidden_desktop(server: str, app: Path, evidence: Evidence):
             policy = await call(session, "ghost_focus_policy")
             if policy.get("policy") != "background" or policy.get("locked") is not True:
                 raise Blocked("Ghost did not confirm a locked background focus policy")
-            desktop = Desktop(session, "wp-" + evidence.session_id, evidence)
+            desktop = desktop_class(session, "wp-" + evidence.session_id, evidence)
             created = await call(session, "ghost_desktop_create", id=desktop.id)
             try:
                 if created.get("id") != desktop.id or created.get("real_input_supported") is not False:
                     raise Blocked("Ghost did not confirm the requested hidden desktop")
+                if isinstance(name := created.get("desktop"), str):
+                    desktop.native_name = name
+                    evidence.record("desktop_created", name=name, desktop=desktop.id)
                 yield desktop
             finally:
-                closed = await call(session, "ghost_desktop_close", id=desktop.id)
-                evidence.record("desktop_closed", **closed)
-                terminated = closed.get("terminated_pids", [])
-                for process in evidence.processes:
-                    process["termination_confirmed"] = closed.get("ok") is True and process["pid"] in terminated
-                if closed.get("ok") is not True or (
-                    desktop.pid is not None and desktop.pid not in terminated
-                ):
-                    raise Blocked("Ghost could not confirm application cleanup")
+                await desktop.close()

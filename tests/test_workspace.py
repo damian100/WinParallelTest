@@ -61,11 +61,12 @@ def test_existing_git_worktrees_are_distinct_workspaces(tmp_path):
     assert b_build.manifest()["source_commit"] is None
 
 
-@pytest.mark.parametrize("foreign_key", ["workspace_id", "build_sha256", "run_id", "session_id"])
+@pytest.mark.parametrize("foreign_key", ["workspace_id", "build_sha256", "run_id", "session_id", "editor"])
 def test_foreign_worker_evidence_never_counts_as_pass(tmp_path, foreign_key):
     workspace = Workspace.open(tmp_path / "alpha")
     build = workspace.import_build(portable(tmp_path / "input.zip"))
     request = {"schema": 2, "workspace": workspace.manifest(), "build": build.manifest(), "run_id": "one",
+               "editor": "classic-notepad",
                "parent": None, "sessions": {"save": "session-a"}, "seeds": {"save": "b" * 32}}
     session = Session.from_request(request, tmp_path, "save")
     session.directory.mkdir()
@@ -84,24 +85,36 @@ def test_save_case_uses_backend_contract_without_native_handles(tmp_path):
 
     class Editor:
         dirty = False
+        column_open = False
 
         async def launch(self, command):
             assert str(document) in command
 
         async def observe(self, label, matches, *, absent=False):
             window = Window("editor", ("*" if self.dirty else "") + document.name + " - Notepad++")
+            if self.column_open:
+                window = Window("column", "Column / Multi-Selection Editor")
+            if absent:
+                assert not matches(window)
+                return None
             assert matches(window)
             return window.key
 
         async def type_text(self, window, text):
-            assert window == "editor"
+            assert window == "column" and self.column_open
             self.content = text
-            self.dirty = True
 
         async def press_key(self, window, key):
-            assert (window, key) == ("editor", "F6")
-            document.write_bytes(self.content.encode())
-            self.dirty = False
+            if (window, key) == ("editor", "F10"):
+                self.column_open = True
+            elif (window, key) == ("column", "Enter"):
+                assert self.column_open
+                self.column_open = False
+                self.dirty = True
+            else:
+                assert (window, key) == ("editor", "F6") and self.dirty
+                document.write_bytes(self.content.encode())
+                self.dirty = False
 
         async def capture_failure(self):
             pass

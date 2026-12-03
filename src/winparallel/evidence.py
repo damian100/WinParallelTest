@@ -39,7 +39,8 @@ class Evidence:
         self.record("launch", process_id=process["id"], pid=pid, desktop=desktop, command=command)
 
     def record(self, step: str, **details) -> None:
-        entry = {"seconds": round(time.monotonic() - self.start, 3), "step": step, **details}
+        now = time.monotonic_ns()
+        entry = {"seconds": round(now / 1e9 - self.start, 3), "monotonic_ns": now, "step": step, **details}
         with (self.directory / "steps.jsonl").open("a", encoding="utf-8") as log:
             log.write(json.dumps(entry, ensure_ascii=False) + "\n")
 

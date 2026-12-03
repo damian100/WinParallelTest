@@ -1,21 +1,17 @@
-import asyncio
 import hashlib
 import os
 import subprocess
-import tempfile
-import time
 from functools import partial
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
-from zipfile import ZipFile
 
-from .evidence import Blocked, Evidence, Mismatch, error_detail
-from .gui import BackendFactory, GuiSession
+from .evidence import Blocked, Evidence
+from .gui import BackendFactory, GuiSession, dismiss_save_as
+from .runner import CASE_TIMEOUT_SECONDS, execute_session, unpack_executable
 from .workspace import TestSession
 
 CASES = ("save", "convert-lf", "cancel-save-as")
 SUITE_VERSION = 1
-CASE_TIMEOUT_SECONDS = 90
 
 
 def new_seed(case: str) -> str:
@@ -24,28 +20,23 @@ def new_seed(case: str) -> str:
 
 
 def unpack_portable(archive: Path, target: Path) -> Path:
-    with ZipFile(archive) as package:
-        for member in package.namelist():
-            path = PureWindowsPath(member)
-            if path.anchor or ".." in path.parts or ":" in member:
-                raise Blocked(f"Invalid portable ZIP member: {member!r}")
-        package.extractall(target)
-    apps = [p for p in target.rglob("notepad++.exe") if p.is_file()]
-    if len(apps) != 1:
-        raise Blocked("Expected one notepad++.exe in the portable ZIP")
-    app = apps[0]
+    app = unpack_executable(archive, target, "notepad++.exe")
     (app.parent / "doLocalConf.xml").touch()
     return app
 
 
-def prepare_profile(profile: Path, case: str) -> None:
+def prepare_profile(profile: Path, case: str, *, trim_before_save: bool = False) -> None:
     profile.mkdir()
-    # Notepad++ menuCmdID.h. F6 invokes Save. F9 invokes the case's second command.
+    # Notepad++ menuCmdID.h. F6 saves. F9 invokes a case-specific command.
     commands = [(41006, 117)]
     if case == "convert-lf":
         commands.append((45002, 120))
     elif case == "cancel-save-as":
         commands.append((41008, 120))
+    elif trim_before_save:
+        commands.append((42024, 120))
+    if case != "convert-lf":
+        commands.append((42034, 121))  # F10 opens Column Editor.
     shortcuts = "".join(
         f'<Shortcut id="{command}" Ctrl="no" Alt="no" Shift="no" Key="{key}"/>'
         for command, key in commands
@@ -53,13 +44,14 @@ def prepare_profile(profile: Path, case: str) -> None:
     (profile / "shortcuts.xml").write_text(
         f"<NotepadPlus><InternalCommands>{shortcuts}</InternalCommands></NotepadPlus>", encoding="utf-8"
     )
-    (profile / "config.xml").write_text(
-        '<NotepadPlus><GUIConfigs><GUIConfig name="noUpdate">yes</GUIConfig></GUIConfigs></NotepadPlus>',
-        encoding="utf-8",
-    )
+    config = '<NotepadPlus><GUIConfigs><GUIConfig name="noUpdate">yes</GUIConfig></GUIConfigs>'
+    if case != "convert-lf":
+        config += '<ColumnEditor choice="text"/>'
+    (profile / "config.xml").write_text(config + "</NotepadPlus>", encoding="utf-8")
 
 
-async def exercise(desktop: GuiSession, app: Path, case: str, token: str, evidence: Evidence) -> None:
+async def exercise(desktop: GuiSession, app: Path, case: str, token: str, evidence: Evidence,
+                   *, before_save_key: str | None = None) -> None:
     profile = evidence.directory / "profile"
     document = evidence.directory / f"wp-{token}.txt"
     marker = f"winparallel-{token}"
@@ -68,7 +60,7 @@ async def exercise(desktop: GuiSession, app: Path, case: str, token: str, eviden
     original = f"{marker}\r\nsecond\r\n".encode() if case == "convert-lf" else b""
     expected = original.replace(b"\r\n", b"\n") if case == "convert-lf" else marker.encode()
     document.write_bytes(original)
-    evidence.record("seed_file", file=document.name, initial_hex=original.hex())
+    evidence.record("seed_file", file=document.name, initial_hex=original.hex(), expected_hex=expected.hex())
     # Notepad++ parses the quotes after '=' in -settingsDir itself.
     executable = subprocess.list2cmdline([str(app)])
     await desktop.launch(f'{executable} -multiInst -nosession -noPlugin -settingsDir="{profile}" "{document}"')
@@ -79,22 +71,30 @@ async def exercise(desktop: GuiSession, app: Path, case: str, token: str, eviden
     if case == "convert-lf":
         await desktop.press_key(main, "F9")
     else:
-        await desktop.type_text(main, marker)
+        # Ghost sends UTF-16 WM_SETTEXT. Use the dialog's standard Edit control
+        # because Scintilla in the document window reads it as a byte string.
+        await desktop.press_key(main, "F10")
+        editor = await desktop.observe(
+            "column_editor_open",
+            lambda w: w.key != main and w.title.strip().casefold() in {
+                "column / multi-selection editor", "column editor", "열 편집기",
+            },
+        )
+        if editor is None:
+            raise Blocked("No owned Column Editor dialog was identified")
+        await desktop.type_text(editor, marker)
+        await desktop.press_key(editor, "Enter")
+        await desktop.observe("column_editor_closed", lambda w: w.key == editor, absent=True)
     await desktop.observe("document_modified", lambda w: w.key == main and w.title.startswith("*"))
 
     if case == "cancel-save-as":
         await desktop.press_key(main, "F9")
-        dialog = await desktop.observe(
-            "save_as_open", lambda w: w.key != main
-            and w.title.strip().rstrip(".…").casefold() in {"save as", "다른 이름으로 저장"},
-        )
-        if dialog is None:
-            raise Blocked("No owned Save As dialog was identified")
-        await desktop.press_key(dialog, "Escape")
-        await desktop.observe("save_as_closed", lambda w: w.key == dialog, absent=True)
+        await dismiss_save_as(desktop, main)
         evidence.expect_bytes(document, original)
         await desktop.observe("edit_retained", lambda w: w.key == main and w.title.startswith("*"))
 
+    if before_save_key is not None:
+        await desktop.press_key(main, before_save_key)
     await desktop.press_key(main, "F6")
     await desktop.observe(
         "document_marked_saved",
@@ -104,51 +104,26 @@ async def exercise(desktop: GuiSession, app: Path, case: str, token: str, eviden
 
 
 async def run_case(archive: Path, server: str, case: str, seed: str, directory: Path,
-                   *, configure_profile=prepare_profile) -> dict:
+                   *, configure_profile=prepare_profile, before_save_key: str | None = None) -> dict:
     """Direct Ghost baseline, also used by the native save control."""
     from .ghost import hidden_desktop
 
     session = TestSession.standalone(case, seed, directory)
-    return await run_session(archive, session, partial(hidden_desktop, server), configure_profile=configure_profile)
+    return await run_session(
+        archive, session, partial(hidden_desktop, server),
+        configure_profile=configure_profile, before_save_key=before_save_key,
+    )
 
 
 async def run_session(archive: Path, session: TestSession, backend: BackendFactory,
-                      *, configure_profile=prepare_profile) -> dict:
-    case, seed, directory = session.case, session.seed, session.directory
-    evidence = Evidence(directory, session.id)
-    status, detail = "BLOCKED", "The case did not finish"
-    try:
-        session.runtime_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=session.id[:12] + "-", dir=session.runtime_root) as temporary:
-            app = unpack_portable(archive, Path(temporary))
-            async with backend(app, evidence) as desktop:
-                deadline = asyncio.timeout(CASE_TIMEOUT_SECONDS)
-                try:
-                    async with deadline:
-                        profile = directory / "profile"
-                        configure_profile(profile, case)
-                        shortcut_hash = hashlib.sha256((profile / "shortcuts.xml").read_bytes()).hexdigest()
-                        evidence.record("profile_prepared", shortcuts_sha256=shortcut_hash)
-                        await exercise(desktop, app, case, seed, evidence)
-                except Exception as error:  # noqa: BLE001 -- classify adapter errors at the session boundary
-                    status = "FAIL" if isinstance(error, Mismatch) else "BLOCKED"
-                    detail = f"{case} exceeded {CASE_TIMEOUT_SECONDS} s" if deadline.expired() else error_detail(error)
-                    try:
-                        await desktop.capture_failure()
-                    except Exception as capture_error:  # noqa: BLE001 -- retain the original verdict
-                        evidence.record("capture_unavailable", reason=error_detail(capture_error))
-                else:
-                    status, detail = "PASS", "All expected file bytes observed"
-    except Exception as error:  # noqa: BLE001 -- persist setup and teardown failures from any backend
-        problem = error_detail(error)
-        evidence.record("setup_or_teardown_error", reason=problem)
-        if status == "FAIL":
-            detail += f" | Cleanup: {problem}"
-        else:
-            detail = f"{detail} | {problem}" if detail != "The case did not finish" else problem
-            status = "BLOCKED"
-    return {
-        **session.identity(), "case": case, "seed": seed, "status": status, "detail": detail,
-        "backend": evidence.backend, "processes": evidence.processes,
-        "seconds": round(time.monotonic() - evidence.start, 3),
-    }
+                      *, configure_profile=prepare_profile, before_save_key: str | None = None) -> dict:
+    async def scenario(desktop, app, case, seed, evidence):
+        profile = evidence.directory / "profile"
+        configure_profile(profile, case)
+        shortcut_hash = hashlib.sha256((profile / "shortcuts.xml").read_bytes()).hexdigest()
+        evidence.record("profile_prepared", shortcuts_sha256=shortcut_hash)
+        await exercise(desktop, app, case, seed, evidence, before_save_key=before_save_key)
+
+    return await execute_session(
+        archive, session, backend, unpack_portable, scenario, timeout=CASE_TIMEOUT_SECONDS,
+    )
